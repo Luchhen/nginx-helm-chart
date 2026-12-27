@@ -1,287 +1,155 @@
+# nginx-helm-chart — GitOps lab on k3s
+
+A small nginx web app delivered end to end on a two-node k3s cluster:
+
+```
+git push ─▶ GitHub Actions (self-hosted runner)
+              ├─ docker build  app/
+              ├─ docker push   ─▶ Harbor (private registry)
+              └─ bump image tag in helm/nginx-app/values.yaml, push back to GitHub
+                                   │
+Argo CD watches the repo ◀─────────┘
+   └─ syncs the Helm chart ─▶ k3s pulls the new image from Harbor ─▶ new pod
+
+OpenTelemetry Collector (DaemonSet) ─▶ ingress logs, node + ingress metrics, traces ─▶ SigNoz
+```
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `app/` | The site: `index.html`, `nginx.conf` (JSON access log, `/nginx_status`), `Dockerfile` (`nginx:alpine`) |
+| `helm/nginx-app/` | Helm chart: Deployment, Service, Ingress, nginx ConfigMap, OpenTelemetry Collector (DaemonSet, ConfigMap, RBAC) |
+| `helm/nginx-app/values.yaml` | Image repository and tag, pull secret, ingress, SigNoz endpoint |
+| `.github/workflows/ci.yaml` | Build → push to Harbor → update the image tag |
+
+## Lab setup
+
+- Two VirtualBox VMs on a NAT network, ports forwarded so they are reachable from the host.
+- k3s: one server node and one agent node.
+- Harbor on the server VM, plain HTTP on port 8080.
+
+Replace `<harbor-host>` below with your Harbor address (this lab uses `10.0.2.15:8080`, which is
+also the repository set in `values.yaml`).
+
+## 1. Harbor
+
+1. Download the offline installer (v2.5.6) from the
+   [Harbor releases page](https://github.com/goharbor/harbor/releases/tag/v2.5.6) and extract it:
+   ```bash
+   tar zxvf harbor-offline-installer-v2.5.6.tgz && cd harbor
+   ```
+2. Copy `harbor.yml.tmpl` to `harbor.yml` and set the hostname, port, and whether HTTPS is used.
+   **Set your own `harbor_admin_password`** — do not keep the default.
+3. Run `./install.sh`, then open Harbor in a browser and log in as `admin`.
+
+Optional — **replication** between two Harbor instances: *Registries → New Endpoint* to register the
+source Harbor, then *Replications → New Replication Rule*.
+
+## 2. Let k3s pull from Harbor
+
+Harbor runs on plain HTTP, so every node needs to know about it. Create
+`/etc/rancher/k3s/registries.yaml` on **each** node:
+
+```yaml
+mirrors:
+  "<harbor-host>":
+    endpoint:
+      - "http://<harbor-host>"
+```
+
+Then restart k3s (`sudo systemctl restart k3s` on the server, `k3s-agent` on the agent).
+
+Create the pull secret the chart refers to (`imagePullSecrets: harbor-secret`). Read the password
+from a prompt so it never lands in shell history:
+
+```bash
+read -rsp "Harbor password: " HARBOR_PW; echo
+kubectl create secret docker-registry harbor-secret \
+  --docker-server=<harbor-host> \
+  --docker-username=<harbor-user> \
+  --docker-password="$HARBOR_PW" \
+  --namespace=default
+unset HARBOR_PW
+```
+
+## 3. Argo CD
+
+```bash
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl get pods -n argocd          # wait until all are Running
+
+# expose the UI on a NodePort
+kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort"}}'
+kubectl get svc argocd-server -n argocd
+
+# initial admin password
+kubectl -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath="{.data.password}" | base64 -d && echo
+```
+
+Create the application (*Applications → New App*):
+
+| Field | Value |
+|---|---|
+| Application name | `nginx-app` |
+| Project | `default` |
+| Sync policy | Automatic |
+| Repository URL | `https://github.com/Luchhen/nginx-helm-chart.git` |
+| Path | `helm/nginx-app` |
+| Cluster | `https://kubernetes.default.svc` |
+| Namespace | `default` |
+| Values file | `values.yaml` |
 
+Check it:
 
-  
+```bash
+kubectl get pods -n default
+kubectl get svc,ingress -n default
+```
 
-Workstation: 
+## 4. CI with GitHub Actions
 
-- Create two VM in oracle using nat adapter 
+The workflow runs on a **self-hosted runner** inside the lab, because GitHub's hosted runners cannot
+reach a private Harbor.
 
-- Port forwarded and accessible via host IP.  
+1. *Settings → Actions → Runners → New self-hosted runner*, follow the steps on the VM, then install
+   it as a service:
+   ```bash
+   sudo ./svc.sh install
+   sudo ./svc.sh start
+   ```
+2. Add the repository secrets used by `ci.yaml`: `HARBOR_URL`, `HARBOR_USERNAME`, `HARBOR_PASSWORD`.
+   The workflow logs in with `--password-stdin`, so the password never appears in the job log.
 
-- One master and One worker using k3s 
+On every push to `main`:
 
-  
+1. The runner builds the image and tags it with the commit SHA and `latest`.
+2. It pushes both tags to Harbor.
+3. It writes the new SHA into `values.yaml` and pushes that commit back to `main`.
+4. Argo CD sees the change and rolls out the new pod.
 
-Installation steps for harbor: 
+The tag-bump commit is pushed with `GITHUB_TOKEN`, and GitHub does not start workflows from pushes
+made with that token, so the pipeline does not loop.
 
-1. Download offline installer from "https://github.com/goharbor/harbor/releases/tag/v2.5.6" 
+**Try it:** edit `app/index.html`, commit and push, then watch the new pod roll out:
 
-2. Extract harbor-offline-installer-v2.5.6.tgz using tar zxvf command 
+```bash
+kubectl get pods -n default -w
+```
 
-3. Under /harbor which is extracted from point 2, copy template file (harbor.yml.tmpl to harbor.yml ) then update harbor.yml by needed values like IP , HTTPs TLS or not , proxy  
+## 5. Monitoring — OpenTelemetry → SigNoz
 
-4. Under /harbor/install.sh 
+The chart deploys an OpenTelemetry Collector as a DaemonSet (`otel/opentelemetry-collector-contrib`)
+that sends to SigNoz over OTLP:
 
-5.  after it finish you can access Harbor Using web browser : 
+| Signal | Source |
+|---|---|
+| Logs | ingress-nginx controller pod logs (`filelog` receiver) |
+| Metrics | node CPU, memory, disk, network, load, filesystem (`hostmetrics`) and the ingress controller's Prometheus endpoint |
+| Traces | OTLP on ports 4317 (gRPC) and 4318 (HTTP), for traces from the ingress controller |
 
-URL : Yourdomin.com  / server IP 
-defult user: admin 
-defulat password: <your-password> 
-
- 
-
-Replication setup Steps 
-
-1- Using web browser access : Yourdomin.com and login. 
-
-2- From left panel, click on Registries --> new endpoint. 
-
-fill your source harbor info as attached screenshot : 
-
- 
-
-3- From left panel, click on Replications --> new replication rule. 
-
-fill your source harbor info as attached screenshot : 
-
- 
-
-Test sample deployment on k3s using local harbor 
-
-1- you need to connect k3s on all nodes with this harbor by add below file : 
-
-user@k3s-server:/etc/rancher/k3s$ cat registries.yaml 
-Then you must restart k3s on all node : 
-
-systemctl restart k3s  
-
-or 
-
-reboot the server.  
-
-2- create below sample deployment ( check image part : image: <harbor-host>/library/nginx-app:latest ). 
-
-Installation of AgroCD 
-
-Step 1 — Create ArgoCD namespace: 
-
-kubectl create namespace argocd 
-
-Step 2 — Install ArgoCD: 
-
-kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml 
-
-Step 4 — Check all pods are ready: 
-
-kubectl get pods -n argocd 
-
-# Should see these all Running: 
-
-# argocd-server 
-
-# argocd-repo-server 
-
-# argocd-application-controller 
-
-# argocd-dex-server 
-
-# argocd-redis 
-
- 
-
-Step 5 — Expose ArgoCD UI (since you're on k3s/VM, use NodePort): 
-
-kubectl patch svc argocd-server -n argocd \ 
-
-  -p '{"spec": {"type": "NodePort"}}' 
-
-Step 6 — Get the NodePort assigned: 
-
-kubectl get svc argocd-server -n argocd 
-
-# Look for PORT(S) like 80:3XXXX/TCP, 443:3XXXX/TCP 
-
- 
-
-Step 7 — Get initial admin password:  
-
-kubectl -n argocd get secret argocd-initial-admin-secret  
-
--o jsonpath="{.data.password}" | base64 -d && echo 
-
-``` 
-
-Then access UI from your host browser: 
-
- 
-
-Create a simple nginx app with Helm Chart in Github: 
-
-Initialize and push to GitHub: 
-
-cd nginx-argocd-app 
-
-git init 
-
-git add . 
-
-git commit -m "Initial nginx helm chart" 
-
-git branch -M main 
-
-git remote add origin https://github.com/Luchhen/nginx-helm-chart.git 
-
-git push -u origin main 
-
- 
-
-Build and push image to Harbor: 
-
-cd app/ 
-
-docker build -t 10.0.2.15:8080/library/nginx-app:latest . 
-
-docker login http://10.0.2.15:8080 -u admin -p <your-password> 
-
-docker push 10.0.2.15:8080/library/nginx-app:latest  
-
-Create Harbor imagePullSecret in k3s: 
-
-kubectl create secret docker-registry harbor-secret \  
-
---docker-server=10.0.2.15:8080 \ 
-
---docker-username=admin \  
-
---docker-password=<your-password> \  
-
---namespace=default 
-
-Connect ArgoCD to your GitHub repo via UI: 
-
-Create ArgoCD Application: 
-
-Applications → New App 
-
-App Name: nginx-app  
-
-Project: default  
-
-Sync Policy: Automatic  
-
-Repo URL:  
-
-Path: helm/nginx-app  
-
-Cluster: https://kubernetes.default.svc  
-
-Namespace: default https://github.com/Luchhen/nginx-helm-chart.git 
-
-Helm Values: values.yaml 
-
-Verify deployment: 
-
-kubectl get pods -n default 
-
-kubectl get svc nginx-app 
-
-Access from host browser 
-
-http://192.168.1.68:<Nodeport> 
-
-GitHub (Helm Chart) → ArgoCD → pulls manifest → k3s deploys pod → pulls image from Harbor 
-
-Want to test the GitOps flow? Try this: 
-
-Edit your index.html 
-
-vim app/index.html 
-
-Change the message to "Hello from GitOps v2! 🎯" 
-
-Rebuild and push new image 
-
-docker build -t 10.0.2.15:8080/library/nginx-app:v2 .  
-
-docker push 10.0.2.15:8080/library/nginx-app:v2 
-
-Update values.yaml tag to v2 
-
-git commit & push → ArgoCD auto-syncs → new pod deploys! 
-
- 
-
-FULL CI/CD pipeline Using GitHub Actions: 
-
- 
-
- 
-
-Install and start as a service: 
-
-sudo ./svc.sh install 
-sudo ./svc.sh start 
-
- 
-
- 
-
-Create ci.yaml 
-
-Push workflow to GitHub: 
-
-mkdir -p .github/workflows 
-
-create ci.yaml with content above 
-
-git add .github/workflows/ci.yaml  
-
-git commit -m "ci: add github actions workflow"  
-
-git push origin main 
-
- 
-**What happens on every push to main: ** 
-  
-
-You push code change to app/  
-
-↓  
-
-GitHub Actions triggers on self-hosted VM runner  
-
-↓ 
-
- Runner builds Docker image locally  
-
-↓ 
-
- Runner pushes image to Harbor (10.0.2.15:8080) ✅ 
-
- ↓  
-
-Runner updates values.yaml with new image tag  
-
-↓  
-
-Runner pushes values.yaml back to GitHub  
-
-↓  
-
-ArgoCD detects values.yaml changed  
-
-↓  
-
-ArgoCD syncs → k3s pulls new image from Harbor 
-
-↓ New pod running with latest code! ✅ 
-
- 
-
- 
-
- 
-
- 
-
- 
+All signals are tagged `service.name=nginx-argocd-app`. The SigNoz endpoint is set in
+`values.yaml` (`signoz.endpoint`) and in `templates/otel-configmap.yaml`; change both to your own
+SigNoz address.
